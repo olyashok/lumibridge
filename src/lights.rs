@@ -11,12 +11,9 @@ pub const GREEN: Rgb = Rgb(0, 255, 80);
 pub const DIM: Rgb = Rgb(22, 22, 22);
 
 /// Convention (locked 2026-04-25): channel 0 = right hand (GREEN), channel 1 = left hand (BLUE).
-/// Browser app at /Users/alex/src/lumi/keyrain/ (separate public repo) depends on this mapping
-/// via the Web MIDI key-lights protocol — it sends `note-on` on MIDI channel 0 for right-hand
-/// notes and channel 1 for left-hand notes. Reordering this array, renaming GREEN/BLUE, or
-/// changing the channel→color mapping is a wire-contract change and requires coordinated PRs
-/// in both repositories within the same release window. See keyrain/CONTRIBUTING.md
-/// §"Wire contract changes" and the test `channel_zero_is_green_channel_one_is_blue` below.
+/// Companion Web MIDI apps may depend on this mapping. Reordering this array,
+/// renaming GREEN/BLUE, or changing the channel-to-color mapping is a
+/// wire-contract change.
 const FINGER_CHANNEL_COLORS: [Rgb; 13] = [
     GREEN, BLUE, BLUE, BLUE, BLUE, BLUE, GREEN, GREEN, GREEN, GREEN, GREEN, BLUE, GREEN,
 ];

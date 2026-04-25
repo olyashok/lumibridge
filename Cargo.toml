@@ -4,6 +4,8 @@ version = "0.1.0"
 edition = "2024"
 description = "Single-binary bridge for ROLI LUMI Keys input and per-key lights."
 license = "MIT"
+repository = "https://github.com/olyashok/lumibridge"
+readme = "README.md"
 
 [dependencies]
 anyhow = "1"
