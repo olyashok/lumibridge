@@ -1,0 +1,9 @@
+{
+  "lumi_port": "LUMI Keys BLOCK",
+  "input_port": "LUMI Keys",
+  "lights_port": "LUMI Lights",
+  "base_note": 36,
+  "key_count": 24,
+  "block_span": 24,
+  "serial_order": []
+}

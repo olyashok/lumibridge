@@ -1,0 +1,17 @@
+[package]
+name = "lumi-bridge"
+version = "0.1.0"
+edition = "2024"
+description = "Single-binary bridge for ROLI LUMI Keys input and per-key lights."
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+blake2 = "0.10"
+ctrlc = "3"
+midir = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[package.metadata.license-policy]
+intent = "MIT-compatible only; do not add copyleft runtime dependencies."
