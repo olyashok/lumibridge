@@ -32,11 +32,14 @@ const BYTE_VALUE_BITS: usize = 8;
 const BYTE_SEQUENCE_CONTINUES_BITS: usize = 1;
 
 const END_BITS: usize = DATA_CHANGE_COMMAND_BITS;
+const SKIP_FEW_BITS: usize = DATA_CHANGE_COMMAND_BITS + BYTE_COUNT_FEW_BITS;
+const SKIP_MANY_BITS: usize = DATA_CHANGE_COMMAND_BITS + BYTE_COUNT_MANY_BITS;
 const SET_SEQUENCE_BASE_BITS: usize = DATA_CHANGE_COMMAND_BITS;
 const SET_SEQUENCE_BYTE_BITS: usize = BYTE_VALUE_BITS + BYTE_SEQUENCE_CONTINUES_BITS;
 const SET_FEW_BITS: usize = DATA_CHANGE_COMMAND_BITS + BYTE_COUNT_FEW_BITS + BYTE_VALUE_BITS;
 const SET_FEW_LAST_BITS: usize = DATA_CHANGE_COMMAND_BITS + BYTE_COUNT_FEW_BITS;
 const SET_MANY_BITS: usize = DATA_CHANGE_COMMAND_BITS + BYTE_COUNT_MANY_BITS + BYTE_VALUE_BITS;
+const MIN_SET_BITS: usize = SET_FEW_LAST_BITS;
 
 #[derive(Debug, Clone)]
 struct InFlight {
@@ -348,6 +351,9 @@ fn encode_regions_limited(
 ) -> bool {
     for region in regions {
         if region.is_skip {
+            if !encoder.has_capacity(skip_bits_needed(region.count) + MIN_SET_BITS + END_BITS) {
+                return false;
+            }
             encoder.skip_bytes(region.count);
             continue;
         }
@@ -359,6 +365,21 @@ fn encode_regions_limited(
         }
     }
     true
+}
+
+fn skip_bits_needed(mut count: usize) -> usize {
+    let mut bits = 0;
+    while count > 0 {
+        if count > FEW_MAX {
+            let chunk = count.min(MANY_MAX);
+            bits += SKIP_MANY_BITS;
+            count -= chunk;
+        } else {
+            bits += SKIP_FEW_BITS;
+            count = 0;
+        }
+    }
+    bits
 }
 
 fn encode_set_region_limited(
@@ -489,6 +510,43 @@ mod tests {
             hex(&packets[1]),
             "f000211077000201006c240a0d225121141a44224328340845065168100a0d225121141a44224328340845065168100a0d225121141a4422432834084506617f03787f007e1f407f07707f017c3f007f0f607f03787f007e1f407f07707f017c3f007f0f607f03787f007e1f407f07707f017c3f007f0f607f03787f007e1f407f07707f017c3f000708200006f7"
         );
+    }
+
+    #[test]
+    fn fragmented_skips_stay_within_packet_limit() {
+        let mut heap = RemoteHeap::new(7200);
+        // Confirm an all-zero baseline first.
+        let baseline = vec![1u8; 7200];
+        heap.set_bytes(0, &baseline);
+        let mut now = Instant::now();
+        while let Some(packet) = heap.send_changes(0, now) {
+            assert!(packet.len() <= 200, "packet exceeded 200 bytes: {}", packet.len());
+            let mut reader = crate::protocol::Packed7BitReader::new(&packet[6..packet.len() - 2]);
+            let _ = reader.read_bits(7);
+            let packet_index = reader.read_bits(16).unwrap() as u16;
+            heap.handle_ack(packet_index);
+            now += Duration::from_millis(10);
+        }
+
+        // Now flip scattered bytes separated by large skips so skips hit near packet boundary.
+        let mut scattered = baseline;
+        for offset in (0..7200).step_by(64) {
+            scattered[offset] = ((offset / 64) % 250 + 2) as u8;
+        }
+        heap.set_bytes(0, &scattered);
+
+        let mut packets = 0;
+        while let Some(packet) = heap.send_changes(0, now) {
+            assert!(packet.len() <= 200, "packet exceeded 200 bytes: {}", packet.len());
+            let mut reader = crate::protocol::Packed7BitReader::new(&packet[6..packet.len() - 2]);
+            let _ = reader.read_bits(7);
+            let packet_index = reader.read_bits(16).unwrap() as u16;
+            heap.handle_ack(packet_index);
+            now += Duration::from_millis(10);
+            packets += 1;
+            assert!(packets < 100, "failed to converge");
+        }
+        assert!(heap.is_idle());
     }
 
     fn hex(data: &[u8]) -> String {

@@ -1,4 +1,4 @@
-use std::{env, fs, path::PathBuf};
+use std::{env, fs, path::PathBuf, process};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -65,22 +65,29 @@ pub fn default_config_path() -> Result<PathBuf> {
 
 pub fn load_config() -> Result<Config> {
     let path = default_config_path()?;
-    let mut config = Config::default();
 
     if path.exists() {
         let data = fs::read_to_string(&path)
             .with_context(|| format!("could not read {}", path.display()))?;
-        config = serde_json::from_str(&data)
+        let config = serde_json::from_str(&data)
             .with_context(|| format!("could not parse {}", path.display()))?;
+        return Ok(config);
     }
 
+    let config = Config::default();
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("could not create {}", parent.display()))?;
     }
 
-    fs::write(&path, serde_json::to_string_pretty(&config)? + "\n")
-        .with_context(|| format!("could not write {}", path.display()))?;
+    let contents = serde_json::to_string_pretty(&config)? + "\n";
+    let tmp_path = path.with_extension(format!("json.tmp.{}", process::id()));
+    fs::write(&tmp_path, contents)
+        .with_context(|| format!("could not write {}", tmp_path.display()))?;
+    fs::rename(&tmp_path, &path).with_context(|| {
+        let _ = fs::remove_file(&tmp_path);
+        format!("could not replace {}", path.display())
+    })?;
 
     Ok(config)
 }

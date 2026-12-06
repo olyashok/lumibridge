@@ -8,20 +8,26 @@ pub struct Rgb(pub u8, pub u8, pub u8);
 
 pub const BLUE: Rgb = Rgb(0, 120, 255);
 pub const GREEN: Rgb = Rgb(0, 255, 80);
+pub const PURPLE: Rgb = Rgb(216, 91, 235);
+pub const ORANGE: Rgb = Rgb(245, 158, 11);
+pub const RED: Rgb = Rgb(239, 68, 68);
+pub const YELLOW: Rgb = Rgb(250, 204, 21);
+pub const WHITE: Rgb = Rgb(255, 255, 255);
 pub const DIM: Rgb = Rgb(22, 22, 22);
 
-/// Convention (locked 2026-04-25): channel 0 = right hand (GREEN), channel 1 = left hand (BLUE).
-/// Companion Web MIDI apps may depend on this mapping. Reordering this array,
-/// renaming GREEN/BLUE, or changing the channel-to-color mapping is a
-/// wire-contract change.
+/// Convention: channel 0 = GREEN, channel 1 = BLUE, channel 2 = PURPLE,
+/// channel 3 = ORANGE, channel 4 = RED, channel 5 = YELLOW, channel 6 = WHITE.
+/// Companion Web MIDI apps may depend on this mapping.
+/// Reordering existing channels is a wire-contract change.
 const FINGER_CHANNEL_COLORS: [Rgb; 13] = [
-    GREEN, BLUE, BLUE, BLUE, BLUE, BLUE, GREEN, GREEN, GREEN, GREEN, GREEN, BLUE, GREEN,
+    GREEN, BLUE, PURPLE, ORANGE, RED, YELLOW, WHITE, GREEN, GREEN, GREEN, GREEN, BLUE, GREEN,
 ];
 
 #[derive(Debug)]
 pub struct LightState {
     key_count: u8,
-    active_notes: HashMap<u8, u8>,
+    /// Active MIDI channels per note, ordered oldest to most recent (deduplicated per channel).
+    active_notes: HashMap<u8, Vec<u8>>,
     local_notes: HashSet<u8>,
     blink_until: HashMap<u8, Instant>,
 }
@@ -41,13 +47,22 @@ impl LightState {
             self.blink_until
                 .insert(note, Instant::now() + Duration::from_millis(35));
         }
-        self.active_notes.insert(note, channel);
+        let channels = self.active_notes.entry(note).or_default();
+        channels.retain(|&existing| existing != channel);
+        channels.push(channel);
     }
 
-    pub fn note_off(&mut self, note: u8) {
-        self.active_notes.remove(&note);
-        if !self.local_notes.contains(&note) {
-            self.blink_until.remove(&note);
+    pub fn note_off(&mut self, channel: u8, note: u8) {
+        let mut became_empty = false;
+        if let Some(channels) = self.active_notes.get_mut(&note) {
+            channels.retain(|&existing| existing != channel);
+            became_empty = channels.is_empty();
+        }
+        if became_empty {
+            self.active_notes.remove(&note);
+            if !self.local_notes.contains(&note) {
+                self.blink_until.remove(&note);
+            }
         }
     }
 
@@ -66,10 +81,24 @@ impl LightState {
         }
     }
 
+    pub fn clear_local(&mut self) {
+        self.local_notes.clear();
+        self.blink_until
+            .retain(|note, _| self.active_notes.contains_key(note));
+    }
+
     pub fn clear(&mut self) {
         self.active_notes.clear();
         self.local_notes.clear();
         self.blink_until.clear();
+    }
+
+    pub fn has_pending_blinks(&self) -> bool {
+        !self.blink_until.is_empty()
+    }
+
+    pub fn has_active_notes(&self) -> bool {
+        !self.active_notes.is_empty()
     }
 
     pub fn expire_blinks(&mut self) -> bool {
@@ -91,7 +120,11 @@ impl LightState {
                 .is_some_and(|until| *until > now)
             {
                 Rgb(0, 0, 0)
-            } else if let Some(channel) = self.active_notes.get(&note) {
+            } else if let Some(channel) = self
+                .active_notes
+                .get(&note)
+                .and_then(|channels| channels.last())
+            {
                 FINGER_CHANNEL_COLORS
                     .get(*channel as usize)
                     .copied()
@@ -149,34 +182,58 @@ mod tests {
     }
 
     #[test]
-    fn channel_zero_is_green_channel_one_is_blue() {
-        // Wire-contract regression test (locked 2026-04-25).
-        // The Keyrain browser app sends note-on on channel 0 for right-hand notes
-        // (expected: GREEN) and channel 1 for left-hand notes (expected: BLUE).
-        // If this test breaks, the bridge has unilaterally changed the wire contract;
-        // either fix the change or coordinate with the keyrain repo.
+    fn overlapping_channels_keep_remaining_note_lit() {
+        let mut state = LightState::new(24);
+        state.note_on(0, 36); // green
+        state.note_on(1, 36); // blue (overlaps)
+        // Clear blink window for color assertion
+        state.blink_until.clear();
+        let (b_lo, b_hi) = rgb565(BLUE);
+        assert_eq!(&state.frame_bytes(36)[0..2], &[b_lo, b_hi]);
+
+        // Releasing channel 0 leaves channel 1 (blue) lit.
+        state.note_off(0, 36);
+        assert_eq!(&state.frame_bytes(36)[0..2], &[b_lo, b_hi]);
+
+        // Releasing channel 1 dims the key.
+        state.note_off(1, 36);
+        let (d_lo, d_hi) = rgb565(DIM);
+        assert_eq!(&state.frame_bytes(36)[0..2], &[d_lo, d_hi]);
+    }
+
+    #[test]
+    fn repeated_same_channel_note_on_turns_off_on_single_note_off() {
+        let mut state = LightState::new(24);
+        state.note_on(0, 36);
+        state.note_on(0, 36);
+        state.note_off(0, 36);
+        let (d_lo, d_hi) = rgb565(DIM);
+        assert_eq!(&state.frame_bytes(36)[0..2], &[d_lo, d_hi]);
+    }
+
+    #[test]
+    fn color_channels_match_browser_contract() {
         let mut state = LightState::new(24);
         let base = 36u8;
 
-        // Right hand on channel 0 → GREEN
-        state.note_on(0, base);
-        let bytes = state.frame_bytes(base);
-        let (lo_g, hi_g) = rgb565(GREEN);
-        assert_eq!(
-            &bytes[0..2],
-            &[lo_g, hi_g],
-            "channel 0 (right hand) must render as GREEN"
-        );
-
-        // Left hand on channel 1 → BLUE
-        state.clear();
-        state.note_on(1, base);
-        let bytes = state.frame_bytes(base);
-        let (lo_b, hi_b) = rgb565(BLUE);
-        assert_eq!(
-            &bytes[0..2],
-            &[lo_b, hi_b],
-            "channel 1 (left hand) must render as BLUE"
-        );
+        for (channel, color, name) in [
+            (0, GREEN, "green"),
+            (1, BLUE, "blue"),
+            (2, PURPLE, "purple"),
+            (3, ORANGE, "orange"),
+            (4, RED, "red"),
+            (5, YELLOW, "yellow"),
+            (6, WHITE, "white"),
+        ] {
+            state.clear();
+            state.note_on(channel, base);
+            let bytes = state.frame_bytes(base);
+            let (lo, hi) = rgb565(color);
+            assert_eq!(
+                &bytes[0..2],
+                &[lo, hi],
+                "channel {channel} must render as {name}"
+            );
+        }
     }
 }

@@ -3,9 +3,17 @@ use anyhow::{Result, bail};
 pub const ROLI_SYSEX_HEADER: &[u8] = &[0xf0, 0x00, 0x21, 0x10, 0x77];
 pub const SERIAL_DUMP_REQUEST: &[u8] = &[0xf0, 0x00, 0x21, 0x10, 0x78, 0x3f, 0xf7];
 pub const SERIAL_DUMP_RESPONSE_HEADER: &[u8] = &[0xf0, 0x00, 0x21, 0x10, 0x78];
-pub const MAC_PREFIX: &[u8] = b"48:B6:20:";
 
 const PROTOCOL_VERSION: u32 = 1;
+const MAX_BLOCKS_IN_TOPOLOGY_PACKET: u32 = 6;
+const MAX_CONNECTIONS_IN_TOPOLOGY_PACKET: u32 = 24;
+
+const TOPOLOGY_DEVICE_BITS: usize = 16 * 7 + 7 + 5 + 1;
+const TOPOLOGY_CONNECTION_BITS: usize = 7 + 5 + 7 + 5;
+const TOUCH_BODY_BITS: usize = 5 + 5 + 12 + 12 + 8;
+const TOUCH_VELOCITY_BODY_BITS: usize = TOUCH_BODY_BITS + 8 + 8 + 8;
+const BUTTON_BODY_BITS: usize = 5 + 12;
+const FIRMWARE_UPDATE_ACK_BITS: usize = 7 + 32;
 
 pub fn checksum(payload: &[u8]) -> u8 {
     let mut c = payload.len() as u8;
@@ -102,11 +110,24 @@ impl<'a> Packed7BitReader<'a> {
         }
         Some(value)
     }
+
+    pub fn skip_bits(&mut self, mut bits: usize) -> bool {
+        if self.remaining_bits() < bits {
+            return false;
+        }
+        while bits > 0 {
+            let take = bits.min(32);
+            self.read_bits(take);
+            bits -= take;
+        }
+        true
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeviceMessage {
     TopologyBegin,
+    TopologyExtend,
     TopologyDevice {
         index: u8,
         serial: String,
@@ -127,17 +148,39 @@ pub enum DeviceMessage {
     },
 }
 
+fn is_mac_address(bytes: &[u8]) -> bool {
+    if bytes.len() != 17 {
+        return false;
+    }
+    for (index, byte) in bytes.iter().enumerate() {
+        if index % 3 == 2 {
+            if *byte != b':' {
+                return false;
+            }
+        } else if !byte.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
 pub fn parse_serial_response(data: &[u8]) -> Option<String> {
-    if !data.starts_with(SERIAL_DUMP_RESPONSE_HEADER) {
+    if !data.starts_with(SERIAL_DUMP_RESPONSE_HEADER) || data.last().copied() != Some(0xf7) {
         return None;
     }
-    let start = data
-        .windows(MAC_PREFIX.len())
-        .position(|window| window == MAC_PREFIX)?
-        + 17;
+
+    let body = &data[SERIAL_DUMP_RESPONSE_HEADER.len()..data.len() - 1];
+    let mac_offset = body.windows(17).position(is_mac_address)?;
+    let start = mac_offset + 17;
     let end = start + 16;
-    let serial = data.get(start..end)?;
-    std::str::from_utf8(serial).ok().map(str::to_string)
+    let serial_bytes = body.get(start..end)?;
+    if !serial_bytes
+        .iter()
+        .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-' || *byte == b'_')
+    {
+        return None;
+    }
+    std::str::from_utf8(serial_bytes).ok().map(str::to_string)
 }
 
 pub fn decode_packet(data: &[u8]) -> Result<Vec<DeviceMessage>> {
@@ -169,20 +212,82 @@ pub fn decode_packet(data: &[u8]) -> Result<Vec<DeviceMessage>> {
         }
 
         match kind {
-            0x01 | 0x04 => decode_topology(&mut reader, &mut messages)?,
-            0x05 => {
-                let _ = reader.read_bits(8);
-                messages.push(DeviceMessage::TopologyEnd);
-            }
-            0x02 => {
-                if let Some(counter) = reader.read_bits(10) {
-                    messages.push(DeviceMessage::PacketAck {
-                        device_index,
-                        counter: counter as u16,
-                    });
+            0x01 => {
+                if !decode_topology(&mut reader, &mut messages, true)? {
+                    break;
                 }
             }
-            0x03 => messages.push(DeviceMessage::ApiActivity { device_index }),
+            0x04 => {
+                if !decode_topology(&mut reader, &mut messages, false)? {
+                    break;
+                }
+            }
+            0x05 => {
+                let Some(version) = reader.read_bits(8) else {
+                    break;
+                };
+                if version > PROTOCOL_VERSION {
+                    bail!("unsupported BLOCKS protocol version {version}");
+                }
+                messages.push(DeviceMessage::TopologyEnd);
+            }
+            0x06 | 0x07 => {
+                // DEVICE_VERSION / DEVICE_NAME: 7-bit topology index + 7-bit length + length * 7-bit chars
+                let (Some(_index), Some(len)) = (reader.read_bits(7), reader.read_bits(7)) else {
+                    break;
+                };
+                if !reader.skip_bits(len as usize * 7) {
+                    break;
+                }
+            }
+            0x02 => {
+                let Some(counter) = reader.read_bits(10) else {
+                    break;
+                };
+                messages.push(DeviceMessage::PacketAck {
+                    device_index,
+                    counter: counter as u16,
+                });
+            }
+            0x03 => {
+                if !reader.skip_bits(FIRMWARE_UPDATE_ACK_BITS) {
+                    break;
+                }
+                messages.push(DeviceMessage::ApiActivity { device_index });
+            }
+            0x10..=0x12 => {
+                if !reader.skip_bits(TOUCH_BODY_BITS) {
+                    break;
+                }
+                messages.push(DeviceMessage::ApiActivity { device_index });
+            }
+            0x13..=0x15 => {
+                if !reader.skip_bits(TOUCH_VELOCITY_BODY_BITS) {
+                    break;
+                }
+                messages.push(DeviceMessage::ApiActivity { device_index });
+            }
+            0x18 => {
+                let Some(cmd) = reader.read_bits(4) else {
+                    break;
+                };
+                let ok = match cmd {
+                    0x00 => reader.skip_bits(8 + 32),           // SET_CONFIG
+                    0x04 => reader.skip_bits(8 + 32 + 32 + 32), // UPDATE_CONFIG
+                    0x07 | 0x09 => true,                        // FACTORY_SYNC_END / RESET
+                    _ => false,
+                };
+                if !ok {
+                    break;
+                }
+                messages.push(DeviceMessage::ApiActivity { device_index });
+            }
+            0x20 | 0x21 => {
+                if !reader.skip_bits(BUTTON_BODY_BITS) {
+                    break;
+                }
+                messages.push(DeviceMessage::ApiActivity { device_index });
+            }
             0x28 => {
                 let (Some(a), Some(b), Some(c)) = (
                     reader.read_bits(32),
@@ -196,9 +301,12 @@ pub fn decode_packet(data: &[u8]) -> Result<Vec<DeviceMessage>> {
                     data: [a, b, c],
                 });
             }
-            0x10..=0x15 | 0x18 | 0x20 | 0x21 | 0x30 => {
+            0x30 => {
+                // LOG_MESSAGE consumes the rest of the packet in 7-bit ASCII characters.
+                while reader.remaining_bits() >= 7 {
+                    let _ = reader.read_bits(7);
+                }
                 messages.push(DeviceMessage::ApiActivity { device_index });
-                break;
             }
             _ => break,
         }
@@ -210,32 +318,42 @@ pub fn decode_packet(data: &[u8]) -> Result<Vec<DeviceMessage>> {
 fn decode_topology(
     reader: &mut Packed7BitReader<'_>,
     messages: &mut Vec<DeviceMessage>,
-) -> Result<()> {
-    let Some(version) = reader.read_bits(8) else {
-        return Ok(());
-    };
+    is_new_topology: bool,
+) -> Result<bool> {
+    if reader.remaining_bits() < 8 + 7 + 8 {
+        return Ok(false);
+    }
+
+    let version = reader.read_bits(8).expect("checked remaining_bits");
     if version > PROTOCOL_VERSION {
         bail!("unsupported BLOCKS protocol version {version}");
     }
-    let Some(device_count) = reader.read_bits(7) else {
-        return Ok(());
-    };
-    let Some(connection_count) = reader.read_bits(8) else {
-        return Ok(());
-    };
+    let device_count = reader.read_bits(7).expect("checked remaining_bits");
+    let connection_count = reader.read_bits(8).expect("checked remaining_bits");
 
-    messages.push(DeviceMessage::TopologyBegin);
+    let body_bits = device_count as usize * TOPOLOGY_DEVICE_BITS
+        + connection_count as usize * TOPOLOGY_CONNECTION_BITS;
+    if reader.remaining_bits() < body_bits {
+        return Ok(false);
+    }
+
+    if is_new_topology {
+        messages.push(DeviceMessage::TopologyBegin);
+    } else {
+        messages.push(DeviceMessage::TopologyExtend);
+    }
+
     for _ in 0..device_count {
         let mut chars = Vec::with_capacity(16);
         for _ in 0..16 {
-            chars.push(reader.read_bits(7).unwrap_or(0) as u8);
+            chars.push(reader.read_bits(7).expect("checked body_bits") as u8);
         }
         let serial = String::from_utf8_lossy(&chars)
             .trim_matches(char::from(0))
             .to_string();
-        let index = reader.read_bits(7).unwrap_or(0) as u8;
-        let battery_level = reader.read_bits(5).unwrap_or(0) as u8;
-        let battery_charging = reader.read_bits(1).unwrap_or(0) != 0;
+        let index = reader.read_bits(7).expect("checked body_bits") as u8;
+        let battery_level = reader.read_bits(5).expect("checked body_bits") as u8;
+        let battery_charging = reader.read_bits(1).expect("checked body_bits") != 0;
         messages.push(DeviceMessage::TopologyDevice {
             index,
             serial,
@@ -245,13 +363,15 @@ fn decode_topology(
     }
 
     for _ in 0..connection_count {
-        let _ = reader.read_bits(7);
-        let _ = reader.read_bits(5);
-        let _ = reader.read_bits(7);
-        let _ = reader.read_bits(5);
+        let _ = reader.skip_bits(TOPOLOGY_CONNECTION_BITS);
     }
-    messages.push(DeviceMessage::TopologyEnd);
-    Ok(())
+
+    if device_count < MAX_BLOCKS_IN_TOPOLOGY_PACKET
+        && connection_count < MAX_CONNECTIONS_IN_TOPOLOGY_PACKET
+    {
+        messages.push(DeviceMessage::TopologyEnd);
+    }
+    Ok(true)
 }
 
 fn build_with_payload(device_index: u8, writer: Packed7BitWriter) -> Vec<u8> {
@@ -304,6 +424,17 @@ pub fn build_shared_data_change(
 mod tests {
     use super::*;
 
+    fn wrap_device_packet(device_index: u8, writer: Packed7BitWriter) -> Vec<u8> {
+        let payload = writer.into_bytes();
+        let mut packet = Vec::new();
+        packet.extend_from_slice(ROLI_SYSEX_HEADER);
+        packet.push(device_index & 0x3f);
+        packet.extend_from_slice(&payload);
+        packet.push(checksum(&payload));
+        packet.push(0xf7);
+        packet
+    }
+
     #[test]
     fn writer_round_trips_across_7_bit_boundary() {
         let mut writer = Packed7BitWriter::new();
@@ -313,5 +444,109 @@ mod tests {
         let mut reader = Packed7BitReader::new(&data);
         assert_eq!(reader.read_bits(7), Some(0x7f));
         assert_eq!(reader.read_bits(8), Some(0xab));
+    }
+
+    #[test]
+    fn serial_parser_accepts_any_mac_oui() {
+        let mut standard = SERIAL_DUMP_RESPONSE_HEADER.to_vec();
+        standard.extend_from_slice(b"48:B6:20:AA:BB:CCLKB1234567890123");
+        standard.push(0xf7);
+        assert_eq!(
+            parse_serial_response(&standard).as_deref(),
+            Some("LKB1234567890123")
+        );
+
+        let mut other_oui = SERIAL_DUMP_RESPONSE_HEADER.to_vec();
+        other_oui.extend_from_slice(b"xx00:11:22:33:44:55LKB9999888877776zz");
+        other_oui.push(0xf7);
+        assert_eq!(
+            parse_serial_response(&other_oui).as_deref(),
+            Some("LKB9999888877776")
+        );
+    }
+
+    #[test]
+    fn decode_packet_preserves_ack_and_program_event_after_button_and_touch() {
+        let mut writer = Packed7BitWriter::new();
+        writer.write_bits(12345, 32); // timestamp
+        // Button down (0x20): 5-bit offset + 12-bit button id
+        writer.write_bits(0x20, 7);
+        writer.write_bits(1, 5);
+        writer.write_bits(7, 12);
+        // Touch start (0x10): 5 + 5 + 12 + 12 + 8 bits
+        writer.write_bits(0x10, 7);
+        writer.write_bits(0, 5);
+        writer.write_bits(0, 5);
+        writer.write_bits(100, 12);
+        writer.write_bits(200, 12);
+        writer.write_bits(50, 8);
+        // PacketAck (0x02): 10-bit counter = 42
+        writer.write_bits(0x02, 7);
+        writer.write_bits(42, 10);
+        // ProgramEvent (0x28): three 32-bit ints
+        writer.write_bits(0x28, 7);
+        writer.write_bits(1, 32);
+        writer.write_bits(12, 32);
+        writer.write_bits(100, 32);
+
+        let packet = wrap_device_packet(3, writer);
+        let messages = decode_packet(&packet).unwrap();
+        assert_eq!(
+            messages,
+            vec![
+                DeviceMessage::ApiActivity { device_index: 3 },
+                DeviceMessage::ApiActivity { device_index: 3 },
+                DeviceMessage::PacketAck {
+                    device_index: 3,
+                    counter: 42
+                },
+                DeviceMessage::ProgramEvent {
+                    device_index: 3,
+                    data: [1, 12, 100]
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn decode_topology_distinguishes_begin_and_extend_and_rejects_truncation() {
+        // Truncated topology packet declaring 2 devices but containing no device bytes.
+        let mut truncated = Packed7BitWriter::new();
+        truncated.write_bits(0, 32);
+        truncated.write_bits(0x01, 7);
+        truncated.write_bits(1, 8); // protocol version
+        truncated.write_bits(2, 7); // device count
+        truncated.write_bits(0, 8); // connection count
+        let packet = wrap_device_packet(0, truncated);
+        assert!(decode_packet(&packet).unwrap().is_empty());
+
+        // Topology extend (0x04) with 1 device
+        let mut extend = Packed7BitWriter::new();
+        extend.write_bits(0, 32);
+        extend.write_bits(0x04, 7);
+        extend.write_bits(1, 8);
+        extend.write_bits(1, 7);
+        extend.write_bits(0, 8);
+        for byte in b"LKB0000000000002" {
+            extend.write_bits(*byte as u32, 7);
+        }
+        extend.write_bits(2, 7); // index
+        extend.write_bits(20, 5); // battery
+        extend.write_bits(1, 1); // charging
+        let packet = wrap_device_packet(0, extend);
+        let messages = decode_packet(&packet).unwrap();
+        assert_eq!(
+            messages,
+            vec![
+                DeviceMessage::TopologyExtend,
+                DeviceMessage::TopologyDevice {
+                    index: 2,
+                    serial: "LKB0000000000002".to_string(),
+                    battery_level: 20,
+                    battery_charging: true,
+                },
+                DeviceMessage::TopologyEnd,
+            ]
+        );
     }
 }

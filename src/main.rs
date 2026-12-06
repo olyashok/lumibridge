@@ -8,7 +8,6 @@ use std::{
     env,
     path::Path,
     process::{self, Command},
-    sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
@@ -27,13 +26,12 @@ fn main() -> Result<()> {
     }
 
     let config = config::load_config()?;
-    let (shutdown_tx, shutdown_rx) = mpsc::channel();
-
-    ctrlc::set_handler(move || {
-        let _ = shutdown_tx.send(());
-    })?;
-
-    midi::MidiBridge::run(config, cli.into(), shutdown_rx)
+    midi::MidiBridge::run(config, cli.into(), |shutdown| {
+        ctrlc::set_handler(move || {
+            shutdown.trigger();
+        })
+        .context("could not install signal handler")
+    })
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -103,7 +101,7 @@ Options:
 fn kill_existing_instances(verbose: bool) -> Result<()> {
     let current_pid = process::id();
     let output = Command::new("ps")
-        .args(["-axo", "pid=,args="])
+        .args(["-axo", "pid=,comm="])
         .output()
         .context("could not list processes")?;
 
@@ -114,13 +112,13 @@ fn kill_existing_instances(verbose: bool) -> Result<()> {
     let mut pids = Vec::new();
     for line in String::from_utf8_lossy(&output.stdout).lines() {
         let line = line.trim_start();
-        let Some((pid, args)) = parse_ps_line(line) else {
+        let Some((pid, comm)) = parse_ps_line(line) else {
             continue;
         };
         if pid == current_pid {
             continue;
         }
-        if is_lumi_bridge_process(args) {
+        if is_lumi_bridge_process(comm) {
             pids.push(pid);
         }
     }
@@ -179,15 +177,12 @@ fn parse_ps_line(line: &str) -> Option<(u32, &str)> {
     }
 
     let pid = line[..split_at].parse().ok()?;
-    let args = line[split_at..].trim_start();
-    Some((pid, args))
+    let comm = line[split_at..].trim();
+    Some((pid, comm))
 }
 
-fn is_lumi_bridge_process(args: &str) -> bool {
-    let Some(command) = args.split_whitespace().next() else {
-        return false;
-    };
-    Path::new(command)
+fn is_lumi_bridge_process(comm: &str) -> bool {
+    Path::new(comm)
         .file_name()
         .is_some_and(|name| name == "lumi-bridge")
 }
@@ -199,4 +194,19 @@ fn process_exists(pid: u32) -> bool {
         .arg(pid.to_string())
         .status()
         .is_ok_and(|status| status.success())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matches_lumi_bridge_paths_including_spaces() {
+        assert!(is_lumi_bridge_process("lumi-bridge"));
+        assert!(is_lumi_bridge_process(
+            "/Users/alex/My Projects/lumi/lumibridge/target/release/lumi-bridge"
+        ));
+        assert!(!is_lumi_bridge_process("/usr/bin/cargo"));
+        assert!(!is_lumi_bridge_process("lumi-bridge-helper"));
+    }
 }
