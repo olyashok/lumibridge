@@ -23,7 +23,7 @@ const FINGER_CHANNEL_COLORS: [Rgb; 13] = [
     GREEN, BLUE, PURPLE, ORANGE, RED, YELLOW, WHITE, GREEN, GREEN, GREEN, GREEN, BLUE, GREEN,
 ];
 
-const BLINK_DURATION: Duration = Duration::from_millis(85);
+const BLINK_DURATION: Duration = Duration::from_millis(50);
 const RETRIGGER_BLINK_WINDOW: Duration = Duration::from_millis(90);
 
 #[derive(Debug)]
