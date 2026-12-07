@@ -38,6 +38,7 @@ fn main() -> Result<()> {
 struct CliOptions {
     local_light: bool,
     verbose: bool,
+    trace: bool,
     no_scan: bool,
     kill_existing: bool,
     help: bool,
@@ -48,6 +49,7 @@ impl Default for CliOptions {
         Self {
             local_light: false,
             verbose: false,
+            trace: false,
             no_scan: false,
             kill_existing: true,
             help: false,
@@ -60,6 +62,7 @@ impl From<CliOptions> for midi::RunOptions {
         Self {
             local_light: value.local_light,
             verbose: value.verbose,
+            trace: value.trace,
             no_scan: value.no_scan,
         }
     }
@@ -72,6 +75,7 @@ fn parse_args() -> Result<CliOptions> {
         match arg.as_str() {
             "-h" | "--help" => options.help = true,
             "-v" | "--verbose" => options.verbose = true,
+            "-t" | "--trace" => options.trace = true,
             "--local-light" | "--local-lights" => options.local_light = true,
             "--no-scan" => options.no_scan = true,
             "--no-kill" | "--keep-existing" => options.kill_existing = false,
@@ -91,6 +95,7 @@ Options:
       --local-light    Light physically pressed keys locally; off by default
       --no-scan        Skip the startup LED scan
   -v, --verbose        Print topology, scan, and setup messages
+  -t, --trace          Trace raw physical RX/TX, key events, and light MIDI events
       --no-kill        Do not terminate another running lumi-bridge process
   -h, --help           Show this help
 "

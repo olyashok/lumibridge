@@ -23,6 +23,9 @@ const FINGER_CHANNEL_COLORS: [Rgb; 13] = [
     GREEN, BLUE, PURPLE, ORANGE, RED, YELLOW, WHITE, GREEN, GREEN, GREEN, GREEN, BLUE, GREEN,
 ];
 
+const BLINK_DURATION: Duration = Duration::from_millis(85);
+const RETRIGGER_BLINK_WINDOW: Duration = Duration::from_millis(90);
+
 #[derive(Debug)]
 pub struct LightState {
     key_count: u8,
@@ -30,6 +33,7 @@ pub struct LightState {
     active_notes: HashMap<u8, Vec<u8>>,
     local_notes: HashSet<u8>,
     blink_until: HashMap<u8, Instant>,
+    recent_note_off: HashMap<u8, Instant>,
 }
 
 impl LightState {
@@ -39,13 +43,18 @@ impl LightState {
             active_notes: HashMap::new(),
             local_notes: HashSet::new(),
             blink_until: HashMap::new(),
+            recent_note_off: HashMap::new(),
         }
     }
 
     pub fn note_on(&mut self, channel: u8, note: u8) {
-        if self.active_notes.contains_key(&note) || self.local_notes.contains(&note) {
-            self.blink_until
-                .insert(note, Instant::now() + Duration::from_millis(35));
+        let now = Instant::now();
+        let recently_released = self
+            .recent_note_off
+            .remove(&note)
+            .is_some_and(|off_at| now.duration_since(off_at) <= RETRIGGER_BLINK_WINDOW);
+        if self.active_notes.contains_key(&note) || self.local_notes.contains(&note) || recently_released {
+            self.blink_until.insert(note, now + BLINK_DURATION);
         }
         let channels = self.active_notes.entry(note).or_default();
         channels.retain(|&existing| existing != channel);
@@ -60,6 +69,7 @@ impl LightState {
         }
         if became_empty {
             self.active_notes.remove(&note);
+            self.recent_note_off.insert(note, Instant::now());
             if !self.local_notes.contains(&note) {
                 self.blink_until.remove(&note);
             }
@@ -69,7 +79,7 @@ impl LightState {
     pub fn local_note_on(&mut self, note: u8) {
         if self.local_notes.contains(&note) || self.active_notes.contains_key(&note) {
             self.blink_until
-                .insert(note, Instant::now() + Duration::from_millis(35));
+                .insert(note, Instant::now() + BLINK_DURATION);
         }
         self.local_notes.insert(note);
     }
@@ -91,6 +101,7 @@ impl LightState {
         self.active_notes.clear();
         self.local_notes.clear();
         self.blink_until.clear();
+        self.recent_note_off.clear();
     }
 
     pub fn has_pending_blinks(&self) -> bool {
@@ -179,6 +190,15 @@ mod tests {
         state.note_on(0, 36);
         state.note_on(0, 36);
         assert_eq!(&state.frame_bytes(36)[0..2], &[0, 0]);
+    }
+
+    #[test]
+    fn immediate_note_off_then_note_on_creates_blink_frame() {
+        let mut state = LightState::new(24);
+        state.note_on(0, 64);
+        state.note_off(0, 64);
+        state.note_on(0, 64);
+        assert_eq!(&state.frame_bytes(60)[8..10], &[0, 0]);
     }
 
     #[test]

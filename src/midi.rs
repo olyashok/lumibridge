@@ -19,7 +19,7 @@ use crate::{
     lights::{LightState, Rgb, frame_from_colors},
     protocol::{
         DeviceMessage, SERIAL_DUMP_REQUEST, build_begin_api_mode, build_end_api_mode, build_ping,
-        build_request_topology, decode_packet, parse_serial_response,
+        build_request_topology, decode_packet_detailed, parse_serial_response,
     },
 };
 
@@ -57,8 +57,15 @@ const STARTUP_SWEEP_COLORS: [Rgb; 6] = [
 
 #[derive(Debug, Clone)]
 enum Event {
-    Physical { conn_id: u64, data: Vec<u8> },
-    Light(Vec<u8>),
+    Physical {
+        conn_id: u64,
+        data: Vec<u8>,
+        received_at: Instant,
+    },
+    Light {
+        data: Vec<u8>,
+        received_at: Instant,
+    },
     Shutdown,
 }
 
@@ -75,6 +82,7 @@ impl ShutdownSignal {
 pub struct RunOptions {
     pub local_light: bool,
     pub verbose: bool,
+    pub trace: bool,
     pub no_scan: bool,
 }
 
@@ -117,6 +125,7 @@ pub struct MidiBridge {
     config: Config,
     options: RunOptions,
     trace: bool,
+    started_at: Instant,
     tx: mpsc::Sender<Event>,
     rx: mpsc::Receiver<Event>,
     scan_input: MidiInput,
@@ -210,7 +219,8 @@ impl MidiBridge {
         let mut bridge = Self {
             config,
             options,
-            trace: std::env::var_os("LUMI_BRIDGE_TRACE").is_some(),
+            trace: options.trace || std::env::var_os("LUMI_BRIDGE_TRACE").is_some(),
+            started_at: now,
             tx,
             rx,
             scan_input,
@@ -235,7 +245,7 @@ impl MidiBridge {
             },
         };
 
-        if bridge.options.verbose {
+        if bridge.options.verbose || bridge.trace {
             log_line(&format!(
                 "select this as music input:  {}",
                 bridge.config.input_port
@@ -244,7 +254,10 @@ impl MidiBridge {
                 "select this as light output: {}",
                 bridge.config.lights_port
             ));
-            log_line("running native Rust bridge; press Ctrl+C to stop");
+            log_line(&format!(
+                "running native Rust bridge (trace={}); press Ctrl+C to stop",
+                bridge.trace
+            ));
         }
 
         bridge.try_connect_physical(now);
@@ -334,14 +347,18 @@ impl MidiBridge {
     fn handle_event(&mut self, event: Event) -> bool {
         match event {
             Event::Shutdown => true,
-            Event::Physical { conn_id, data } => {
+            Event::Physical {
+                conn_id,
+                data,
+                received_at,
+            } => {
                 if self.physical.as_ref().is_some_and(|conn| conn.id == conn_id) {
-                    self.handle_physical(&data);
+                    self.handle_physical(&data, received_at);
                 }
                 false
             }
-            Event::Light(data) => {
-                self.handle_light(&data);
+            Event::Light { data, received_at } => {
+                self.handle_light(&data, received_at);
                 false
             }
         }
@@ -400,6 +417,7 @@ impl MidiBridge {
                 let _ = event_tx.send(Event::Physical {
                     conn_id,
                     data: data.to_vec(),
+                    received_at: Instant::now(),
                 });
             },
             (),
@@ -527,12 +545,23 @@ impl MidiBridge {
         }
     }
 
-    fn handle_physical(&mut self, data: &[u8]) {
+    fn handle_physical(&mut self, data: &[u8], received_at: Instant) {
         let now = Instant::now();
+        let queue_us = now.duration_since(received_at).as_micros();
         if let Some(conn) = self.physical.as_mut() {
             conn.last_physical_rx = now;
         }
         if let Some(serial) = parse_serial_response(data) {
+            if self.trace {
+                self.trace_line(
+                    now,
+                    &format!(
+                        "PHY_RX q={queue_us}us len={} serial={serial} hex=[{}]",
+                        data.len(),
+                        format_hex(data)
+                    ),
+                );
+            }
             if self.master_serial.is_none() {
                 if self.options.verbose {
                     log_line(&format!("master serial: {serial}"));
@@ -546,26 +575,64 @@ impl MidiBridge {
             return;
         }
 
-        let messages = match decode_packet(data) {
-            Ok(messages) => {
+        let decoded = match decode_packet_detailed(data) {
+            Ok(decoded) => {
                 if self.trace {
-                    let dev_idx = data.get(5).map(|b| b & 0x3f);
-                    log_line(&format!(
-                        "RX dev={dev_idx:?} len={} msgs={messages:?}",
-                        data.len()
-                    ));
+                    let is_plain_ack = decoded.issue.is_none()
+                        && decoded.messages.len() == 1
+                        && matches!(decoded.messages[0], DeviceMessage::PacketAck { .. });
+                    let is_zero_aftertouch = decoded.issue.is_none()
+                        && decoded.messages.len() == 1
+                        && matches!(
+                            decoded.messages[0],
+                            DeviceMessage::ProgramEvent { data: [2, _, 0], .. }
+                        );
+                    if is_zero_aftertouch {
+                        // Skip zero-pressure aftertouch spam while holding a key.
+                    } else if is_plain_ack {
+                        self.trace_line(
+                            now,
+                            &format!(
+                                "PHY_RX q={queue_us}us dev={:?} ts={:?} len={} msgs={:?}",
+                                decoded.device_index,
+                                decoded.timestamp,
+                                data.len(),
+                                decoded.messages
+                            ),
+                        );
+                    } else {
+                        self.trace_line(
+                            now,
+                            &format!(
+                                "PHY_RX q={queue_us}us dev={:?} ts={:?} len={} msgs={:?} issue={:?} hex=[{}]",
+                                decoded.device_index,
+                                decoded.timestamp,
+                                data.len(),
+                                decoded.messages,
+                                decoded.issue,
+                                format_hex(data)
+                            ),
+                        );
+                    }
                 }
-                messages
+                decoded
             }
             Err(err) => {
-                if self.options.verbose {
-                    eprintln!("ignoring unreadable BLOCKS packet: {err}");
+                if self.options.verbose || self.trace {
+                    self.trace_line(
+                        now,
+                        &format!(
+                            "PHY_RX_ERR q={queue_us}us len={} err={err} hex=[{}]",
+                            data.len(),
+                            format_hex(data)
+                        ),
+                    );
                 }
                 return;
             }
         };
 
-        for message in messages {
+        for message in decoded.messages {
             match message {
                 DeviceMessage::TopologyBegin => self.incoming_devices.clear(),
                 DeviceMessage::TopologyExtend => {}
@@ -615,7 +682,7 @@ impl MidiBridge {
         for uid in removed_uids {
             if let Some(removed) = self.devices.remove(&uid) {
                 if self.options.verbose {
-                    println!("topology: removed LUMI block {}", removed.serial);
+                    log_line(&format!("topology: removed LUMI block {}", removed.serial));
                 }
                 self.release_virtual_notes_in_range(
                     removed.base_note,
@@ -692,7 +759,11 @@ impl MidiBridge {
                     .map(|d| (d.base_note, d.serial.as_str(), d.topology_index))
                     .collect();
                 summary.sort_by_key(|(base, _, _)| *base);
-                println!("topology: {} LUMI block(s): {:?}", summary.len(), summary);
+                log_line(&format!(
+                    "topology: {} LUMI block(s): {:?}",
+                    summary.len(),
+                    summary
+                ));
             }
         }
 
@@ -837,13 +908,13 @@ impl MidiBridge {
         heap.set_bytes(0, PROGRAM);
         heap.set_bytes(PROGRAM.len(), &self.lights.frame_bytes(device.base_note));
         if self.options.verbose {
-            println!(
+            log_line(&format!(
                 "queued LUMI LED program: {} bytes for {} (notes {}-{})",
                 PROGRAM.len(),
                 device.serial,
                 device.base_note,
                 device.base_note + self.config.key_count - 1
-            );
+            ));
         }
         self.heaps.insert(uid, heap);
     }
@@ -900,18 +971,36 @@ impl MidiBridge {
 
     fn handle_program_event(&mut self, device_index: u8, data: [u32; 3], now: Instant) {
         let Some(uid) = self.mark_api_activity(device_index, now) else {
+            if self.trace {
+                self.trace_line(
+                    now,
+                    &format!("KEY_DROP dev={device_index} raw={data:?} reason=no_active_uid"),
+                );
+            }
             return;
         };
         let Some(device) = self.devices.get(&uid) else {
             return;
         };
+        let serial = device.serial.clone();
+        let base_note = device.base_note;
         let event_type = data[0];
         let key_index = data[1] as u8;
         let value = data[2].min(127) as u8;
-        let note = device.base_note.saturating_add(key_index).min(127);
+        let note = base_note.saturating_add(key_index).min(127);
         match event_type {
             1 => {
-                let _ = self.virtual_keys.send(&[0x90, note, value.max(1)]);
+                let vel = value.max(1);
+                let res = self.virtual_keys.send(&[0x90, note, vel]);
+                if self.trace {
+                    self.trace_line(
+                        now,
+                        &format!(
+                            "KEY_TX ON  serial={serial} dev={device_index} key={key_index} base={base_note} note={note} vel={vel} raw={data:?} ok={}",
+                            res.is_ok()
+                        ),
+                    );
+                }
                 self.held_virtual_notes.insert(note);
                 if self.options.local_light {
                     self.lights.local_note_on(note);
@@ -919,18 +1008,55 @@ impl MidiBridge {
                 }
             }
             0 => {
-                let _ = self.virtual_keys.send(&[0x80, note, value]);
+                let res = self.virtual_keys.send(&[0x80, note, value]);
+                if self.trace {
+                    self.trace_line(
+                        now,
+                        &format!(
+                            "KEY_TX OFF serial={serial} dev={device_index} key={key_index} base={base_note} note={note} vel={value} raw={data:?} ok={}",
+                            res.is_ok()
+                        ),
+                    );
+                }
                 self.held_virtual_notes.remove(&note);
                 if self.options.local_light {
                     self.lights.local_note_off(note);
                     self.dirty_lights = true;
                 }
             }
-            _ => {}
+            2 => {
+                // Polyphonic pressure/aftertouch from Littlefoot; ignore zero-pressure idle chatter.
+                if self.trace && value > 0 {
+                    self.trace_line(
+                        now,
+                        &format!(
+                            "KEY_AT serial={serial} dev={device_index} key={key_index} note={note} pressure={value}"
+                        ),
+                    );
+                }
+            }
+            _ => {
+                if self.trace {
+                    self.trace_line(
+                        now,
+                        &format!(
+                            "KEY_UNK serial={serial} dev={device_index} raw={data:?}"
+                        ),
+                    );
+                }
+            }
         }
     }
 
-    fn handle_light(&mut self, data: &[u8]) {
+    fn handle_light(&mut self, data: &[u8], received_at: Instant) {
+        let now = Instant::now();
+        if self.trace {
+            let queue_us = now.duration_since(received_at).as_micros();
+            self.trace_line(
+                now,
+                &format!("LIGHT_RX q={queue_us}us hex=[{}]", format_hex(data)),
+            );
+        }
         let Some(status) = data.first().copied() else {
             return;
         };
@@ -977,11 +1103,11 @@ impl MidiBridge {
                     self.startup_sweep.last_step_at = now;
                     self.startup_sweep.step = 0;
                     if self.options.verbose {
-                        println!(
+                        log_line(&format!(
                             "startup LED scan: {} block(s), {} multi-color loop(s)",
                             self.devices.len(),
                             STARTUP_SWEEP_LOOPS
-                        );
+                        ));
                     }
                     self.write_startup_sweep_frame();
                 }
@@ -1005,7 +1131,7 @@ impl MidiBridge {
                     self.dirty_lights = true;
                     self.write_light_frames();
                     if self.options.verbose {
-                        println!("startup LED scan complete");
+                        log_line("startup LED scan complete");
                     }
                 } else {
                     self.write_startup_sweep_frame();
@@ -1147,7 +1273,7 @@ impl MidiBridge {
         for uid in expired {
             if let Some(device) = self.devices.get_mut(&uid) {
                 if self.options.verbose {
-                    println!("api timeout: {} — resetting API session", device.serial);
+                    log_line(&format!("api timeout: {} — resetting API session", device.serial));
                 }
                 device.api_state = ApiState::NeedsReset;
                 device.program_loaded = false;
@@ -1207,9 +1333,13 @@ impl MidiBridge {
                 }
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 match self.rx.recv_timeout(remaining.min(ACTIVE_TICK)) {
-                    Ok(Event::Physical { conn_id, data }) => {
+                    Ok(Event::Physical {
+                        conn_id,
+                        data,
+                        received_at,
+                    }) => {
                         if self.physical.as_ref().is_some_and(|conn| conn.id == conn_id) {
-                            self.handle_physical(&data);
+                            self.handle_physical(&data, received_at);
                         }
                     }
                     Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -1259,11 +1389,37 @@ impl MidiBridge {
             Some(conn) => conn.output.send(data),
             None => return false,
         };
+        if self.trace {
+            let dev_idx = data.get(5).map(|b| b & 0x3f);
+            let msg_kind = data.get(6).copied();
+            // Skip logging pure ping packets (len 10, cmd=0x01, ping=0x03) unless send failed.
+            let is_ping = data.len() == 10 && msg_kind == Some(0x01) && data.get(7) == Some(&0x03);
+            if !is_ping || result.is_err() {
+                self.trace_line(
+                    now,
+                    &format!(
+                        "PHY_TX dev={dev_idx:?} len={} ok={} hex=[{}]",
+                        data.len(),
+                        result.is_ok(),
+                        format_hex(data)
+                    ),
+                );
+            }
+        }
         if let Err(err) = result {
             self.disconnect_physical(&format!("MIDI send error: {err}"), now);
             return false;
         }
         true
+    }
+
+    fn trace_line(&self, now: Instant, message: &str) {
+        let elapsed = now.duration_since(self.started_at);
+        log_line(&format!(
+            "[+{:06}.{:03}s] {message}",
+            elapsed.as_secs(),
+            elapsed.subsec_millis()
+        ));
     }
     fn find_matching_physical_ports(
         &self,
@@ -1339,6 +1495,17 @@ impl MidiBridge {
     }
 }
 
+fn format_hex(data: &[u8]) -> String {
+    let mut out = String::with_capacity(data.len().saturating_mul(3));
+    for (idx, byte) in data.iter().enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{byte:02x}"));
+    }
+    out
+}
+
 fn log_line(message: &str) {
     println!("{message}");
     let _ = io::stdout().flush();
@@ -1358,7 +1525,10 @@ fn create_virtual_ports(
         .create_virtual(
             &config.lights_port,
             move |_timestamp, data, _| {
-                let _ = tx.send(Event::Light(data.to_vec()));
+                let _ = tx.send(Event::Light {
+                    data: data.to_vec(),
+                    received_at: Instant::now(),
+                });
             },
             (),
         )

@@ -183,26 +183,66 @@ pub fn parse_serial_response(data: &[u8]) -> Option<String> {
     std::str::from_utf8(serial_bytes).ok().map(str::to_string)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PacketDecodeIssue {
+    NotRoliSysex,
+    ChecksumMismatch { expected: u8, actual: u8 },
+    TruncatedTimestamp,
+    UnknownMessageKind { kind: u32, remaining_bits: usize },
+    TruncatedMessage { kind: u32, remaining_bits: usize },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedPacket {
+    pub device_index: Option<u8>,
+    pub timestamp: Option<u32>,
+    pub messages: Vec<DeviceMessage>,
+    pub issue: Option<PacketDecodeIssue>,
+}
+
+#[allow(dead_code)]
 pub fn decode_packet(data: &[u8]) -> Result<Vec<DeviceMessage>> {
+    Ok(decode_packet_detailed(data)?.messages)
+}
+
+pub fn decode_packet_detailed(data: &[u8]) -> Result<DecodedPacket> {
     if data.len() < ROLI_SYSEX_HEADER.len() + 3
         || !data.starts_with(ROLI_SYSEX_HEADER)
         || data.last().copied() != Some(0xf7)
     {
-        return Ok(Vec::new());
+        return Ok(DecodedPacket {
+            device_index: None,
+            timestamp: None,
+            messages: Vec::new(),
+            issue: Some(PacketDecodeIssue::NotRoliSysex),
+        });
     }
 
     let device_index = data[ROLI_SYSEX_HEADER.len()] & 0x3f;
     let payload = &data[ROLI_SYSEX_HEADER.len() + 1..data.len() - 2];
-    if checksum(payload) != data[data.len() - 2] {
-        return Ok(Vec::new());
+    let expected = checksum(payload);
+    let actual = data[data.len() - 2];
+    if expected != actual {
+        return Ok(DecodedPacket {
+            device_index: Some(device_index),
+            timestamp: None,
+            messages: Vec::new(),
+            issue: Some(PacketDecodeIssue::ChecksumMismatch { expected, actual }),
+        });
     }
 
     let mut reader = Packed7BitReader::new(payload);
-    let Some(_timestamp) = reader.read_bits(32) else {
-        return Ok(Vec::new());
+    let Some(timestamp) = reader.read_bits(32) else {
+        return Ok(DecodedPacket {
+            device_index: Some(device_index),
+            timestamp: None,
+            messages: Vec::new(),
+            issue: Some(PacketDecodeIssue::TruncatedTimestamp),
+        });
     };
 
     let mut messages = Vec::new();
+    let mut issue = None;
     while reader.remaining_bits() >= 7 {
         let Some(kind) = reader.read_bits(7) else {
             break;
@@ -214,16 +254,28 @@ pub fn decode_packet(data: &[u8]) -> Result<Vec<DeviceMessage>> {
         match kind {
             0x01 => {
                 if !decode_topology(&mut reader, &mut messages, true)? {
+                    issue = Some(PacketDecodeIssue::TruncatedMessage {
+                        kind,
+                        remaining_bits: reader.remaining_bits(),
+                    });
                     break;
                 }
             }
             0x04 => {
                 if !decode_topology(&mut reader, &mut messages, false)? {
+                    issue = Some(PacketDecodeIssue::TruncatedMessage {
+                        kind,
+                        remaining_bits: reader.remaining_bits(),
+                    });
                     break;
                 }
             }
             0x05 => {
                 let Some(version) = reader.read_bits(8) else {
+                    issue = Some(PacketDecodeIssue::TruncatedMessage {
+                        kind,
+                        remaining_bits: reader.remaining_bits(),
+                    });
                     break;
                 };
                 if version > PROTOCOL_VERSION {
@@ -234,14 +286,26 @@ pub fn decode_packet(data: &[u8]) -> Result<Vec<DeviceMessage>> {
             0x06 | 0x07 => {
                 // DEVICE_VERSION / DEVICE_NAME: 7-bit topology index + 7-bit length + length * 7-bit chars
                 let (Some(_index), Some(len)) = (reader.read_bits(7), reader.read_bits(7)) else {
+                    issue = Some(PacketDecodeIssue::TruncatedMessage {
+                        kind,
+                        remaining_bits: reader.remaining_bits(),
+                    });
                     break;
                 };
                 if !reader.skip_bits(len as usize * 7) {
+                    issue = Some(PacketDecodeIssue::TruncatedMessage {
+                        kind,
+                        remaining_bits: reader.remaining_bits(),
+                    });
                     break;
                 }
             }
             0x02 => {
                 let Some(counter) = reader.read_bits(10) else {
+                    issue = Some(PacketDecodeIssue::TruncatedMessage {
+                        kind,
+                        remaining_bits: reader.remaining_bits(),
+                    });
                     break;
                 };
                 messages.push(DeviceMessage::PacketAck {
@@ -251,24 +315,40 @@ pub fn decode_packet(data: &[u8]) -> Result<Vec<DeviceMessage>> {
             }
             0x03 => {
                 if !reader.skip_bits(FIRMWARE_UPDATE_ACK_BITS) {
+                    issue = Some(PacketDecodeIssue::TruncatedMessage {
+                        kind,
+                        remaining_bits: reader.remaining_bits(),
+                    });
                     break;
                 }
                 messages.push(DeviceMessage::ApiActivity { device_index });
             }
             0x10..=0x12 => {
                 if !reader.skip_bits(TOUCH_BODY_BITS) {
+                    issue = Some(PacketDecodeIssue::TruncatedMessage {
+                        kind,
+                        remaining_bits: reader.remaining_bits(),
+                    });
                     break;
                 }
                 messages.push(DeviceMessage::ApiActivity { device_index });
             }
             0x13..=0x15 => {
                 if !reader.skip_bits(TOUCH_VELOCITY_BODY_BITS) {
+                    issue = Some(PacketDecodeIssue::TruncatedMessage {
+                        kind,
+                        remaining_bits: reader.remaining_bits(),
+                    });
                     break;
                 }
                 messages.push(DeviceMessage::ApiActivity { device_index });
             }
             0x18 => {
                 let Some(cmd) = reader.read_bits(4) else {
+                    issue = Some(PacketDecodeIssue::TruncatedMessage {
+                        kind,
+                        remaining_bits: reader.remaining_bits(),
+                    });
                     break;
                 };
                 let ok = match cmd {
@@ -278,12 +358,20 @@ pub fn decode_packet(data: &[u8]) -> Result<Vec<DeviceMessage>> {
                     _ => false,
                 };
                 if !ok {
+                    issue = Some(PacketDecodeIssue::TruncatedMessage {
+                        kind,
+                        remaining_bits: reader.remaining_bits(),
+                    });
                     break;
                 }
                 messages.push(DeviceMessage::ApiActivity { device_index });
             }
             0x20 | 0x21 => {
                 if !reader.skip_bits(BUTTON_BODY_BITS) {
+                    issue = Some(PacketDecodeIssue::TruncatedMessage {
+                        kind,
+                        remaining_bits: reader.remaining_bits(),
+                    });
                     break;
                 }
                 messages.push(DeviceMessage::ApiActivity { device_index });
@@ -294,6 +382,10 @@ pub fn decode_packet(data: &[u8]) -> Result<Vec<DeviceMessage>> {
                     reader.read_bits(32),
                     reader.read_bits(32),
                 ) else {
+                    issue = Some(PacketDecodeIssue::TruncatedMessage {
+                        kind,
+                        remaining_bits: reader.remaining_bits(),
+                    });
                     break;
                 };
                 messages.push(DeviceMessage::ProgramEvent {
@@ -308,11 +400,22 @@ pub fn decode_packet(data: &[u8]) -> Result<Vec<DeviceMessage>> {
                 }
                 messages.push(DeviceMessage::ApiActivity { device_index });
             }
-            _ => break,
+            _ => {
+                issue = Some(PacketDecodeIssue::UnknownMessageKind {
+                    kind,
+                    remaining_bits: reader.remaining_bits(),
+                });
+                break;
+            }
         }
     }
 
-    Ok(messages)
+    Ok(DecodedPacket {
+        device_index: Some(device_index),
+        timestamp: Some(timestamp),
+        messages,
+        issue,
+    })
 }
 
 fn decode_topology(
