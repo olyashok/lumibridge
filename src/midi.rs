@@ -1537,12 +1537,68 @@ fn create_virtual_ports(
     Ok((virtual_keys, virtual_lights))
 }
 
-#[cfg(not(unix))]
+/// Windows (WinMM) cannot create virtual MIDI ports, so the bridge attaches to two
+/// loopback ports made beforehand by a tool such as loopMIDI. Each loopback port has both
+/// ends: the bridge writes to the key port and reads from the light port.
+#[cfg(windows)]
+fn create_virtual_ports(
+    config: &Config,
+    tx: mpsc::Sender<Event>,
+) -> Result<(MidiOutputConnection, MidiInputConnection<()>)> {
+    let key_output = MidiOutput::new("lumi-bridge-keys")?;
+    let key_port = key_output
+        .ports()
+        .into_iter()
+        .find(|port| {
+            key_output
+                .port_name(port)
+                .is_ok_and(|name| name == config.input_port)
+        })
+        .with_context(|| missing_loopback_port(&config.input_port))?;
+
+    let mut light_input = MidiInput::new("lumi-bridge-lights")?;
+    light_input.ignore(Ignore::None);
+    let light_port = light_input
+        .ports()
+        .into_iter()
+        .find(|port| {
+            light_input
+                .port_name(port)
+                .is_ok_and(|name| name == config.lights_port)
+        })
+        .with_context(|| missing_loopback_port(&config.lights_port))?;
+
+    let virtual_keys = key_output
+        .connect(&key_port, "lumi-bridge-keys")
+        .map_err(|err| anyhow::anyhow!("could not open {:?}: {err}", config.input_port))?;
+    let virtual_lights = light_input
+        .connect(
+            &light_port,
+            "lumi-bridge-lights",
+            move |_timestamp, data, _| {
+                let _ = tx.send(Event::Light {
+                    data: data.to_vec(),
+                    received_at: Instant::now(),
+                });
+            },
+            (),
+        )
+        .map_err(|err| anyhow::anyhow!("could not open {:?}: {err}", config.lights_port))?;
+
+    Ok((virtual_keys, virtual_lights))
+}
+
+#[cfg(windows)]
+fn missing_loopback_port(name: &str) -> String {
+    format!("MIDI port {name:?} not found; start loopMIDI and add a port with exactly this name")
+}
+
+#[cfg(not(any(unix, windows)))]
 fn create_virtual_ports(
     _config: &Config,
     _tx: mpsc::Sender<Event>,
 ) -> Result<(MidiOutputConnection, MidiInputConnection<()>)> {
-    anyhow::bail!("virtual MIDI ports are only supported on macOS and Linux");
+    anyhow::bail!("virtual MIDI ports are not supported on this platform");
 }
 
 /// Assigns stable left-to-right block indices for all currently attached LUMI serials.
