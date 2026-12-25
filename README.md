@@ -52,6 +52,17 @@ Then select these ports in your MIDI app:
 - Input: `LUMI Keys`
 - Light/output destination: `LUMI Lights`
 
+### Windows
+
+Windows apps cannot create virtual MIDI ports themselves, so the bridge uses
+ports made by [loopMIDI](https://www.tobias-erichsen.de/software/loopmidi.html):
+
+1. Install and start loopMIDI, and keep it running.
+2. Add two ports named exactly `LUMI Keys` and `LUMI Lights`.
+3. Run `target\release\lumi-bridge.exe --verbose`.
+
+Only run one bridge at a time: it does not stop an already running copy on Windows.
+
 ## Configuration
 
 On first run, the bridge writes a settings file:
