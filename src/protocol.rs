@@ -12,7 +12,8 @@ const TOPOLOGY_DEVICE_BITS: usize = 16 * 7 + 7 + 5 + 1;
 const TOPOLOGY_CONNECTION_BITS: usize = 7 + 5 + 7 + 5;
 const TOUCH_BODY_BITS: usize = 5 + 5 + 12 + 12 + 8;
 const TOUCH_VELOCITY_BODY_BITS: usize = TOUCH_BODY_BITS + 8 + 8 + 8;
-const BUTTON_BODY_BITS: usize = 5 + 12;
+const BUTTON_TIMESTAMP_BITS: usize = 5;
+const BUTTON_ID_BITS: usize = 12;
 const FIRMWARE_UPDATE_ACK_BITS: usize = 7 + 32;
 
 pub fn checksum(payload: &[u8]) -> u8 {
@@ -142,6 +143,11 @@ pub enum DeviceMessage {
     ProgramEvent {
         device_index: u8,
         data: [u32; 3],
+    },
+    Button {
+        device_index: u8,
+        id: u16,
+        pressed: bool,
     },
     ApiActivity {
         device_index: u8,
@@ -367,14 +373,21 @@ pub fn decode_packet_detailed(data: &[u8]) -> Result<DecodedPacket> {
                 messages.push(DeviceMessage::ApiActivity { device_index });
             }
             0x20 | 0x21 => {
-                if !reader.skip_bits(BUTTON_BODY_BITS) {
+                let (Some(_timestamp), Some(id)) = (
+                    reader.read_bits(BUTTON_TIMESTAMP_BITS),
+                    reader.read_bits(BUTTON_ID_BITS),
+                ) else {
                     issue = Some(PacketDecodeIssue::TruncatedMessage {
                         kind,
                         remaining_bits: reader.remaining_bits(),
                     });
                     break;
-                }
-                messages.push(DeviceMessage::ApiActivity { device_index });
+                };
+                messages.push(DeviceMessage::Button {
+                    device_index,
+                    id: id as u16,
+                    pressed: kind == 0x20,
+                });
             }
             0x28 => {
                 let (Some(a), Some(b), Some(c)) = (
@@ -597,7 +610,11 @@ mod tests {
         assert_eq!(
             messages,
             vec![
-                DeviceMessage::ApiActivity { device_index: 3 },
+                DeviceMessage::Button {
+                    device_index: 3,
+                    id: 7,
+                    pressed: true
+                },
                 DeviceMessage::ApiActivity { device_index: 3 },
                 DeviceMessage::PacketAck {
                     device_index: 3,

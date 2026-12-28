@@ -23,6 +23,9 @@ use crate::{
     },
 };
 
+/// Controllers 102-119 have no assigned meaning in MIDI; button `n` is sent as `102 + n`.
+const BUTTON_CC_BASE: u8 = 102;
+const BUTTON_CC_LAST: u8 = 119;
 const PROGRAM: &[u8] = include_bytes!("../assets/lumi_lights.bin");
 const HEAP_SIZE: usize = 7200;
 const ACTIVE_TICK: Duration = Duration::from_millis(5);
@@ -654,8 +657,13 @@ impl MidiBridge {
                 DeviceMessage::ProgramEvent { device_index, data } => {
                     self.handle_program_event(device_index, data, now);
                 }
+                DeviceMessage::Button {
+                    device_index,
+                    id,
+                    pressed,
+                } => self.handle_button(device_index, id, pressed, now),
                 DeviceMessage::ApiActivity { device_index } => {
-                    self.mark_api_activity(device_index, now);
+                    self.mark_api_activity(device_index, false, now);
                 }
             }
         }
@@ -855,7 +863,7 @@ impl MidiBridge {
     }
 
     fn handle_ack(&mut self, device_index: u8, counter: u16, now: Instant) {
-        let Some(uid) = self.mark_api_activity(device_index, now) else {
+        let Some(uid) = self.mark_api_activity(device_index, true, now) else {
             return;
         };
         if let Some(heap) = self.heaps.get_mut(&uid) {
@@ -867,7 +875,16 @@ impl MidiBridge {
 
     /// Records API activity for a device once it is in `Activating` or `Active` state.
     /// Ignores stale messages received during `NeedsReset` / `ResetSettling`.
-    fn mark_api_activity(&mut self, device_index: u8, now: Instant) -> Option<u64> {
+    ///
+    /// Only a packet ack completes the activation. Other messages can still come from the block's
+    /// previous program; writing the heap before the block has acked `beginAPIMode` makes it drop
+    /// the first packet, and that late ack then looks like the ack of the dropped packet.
+    fn mark_api_activity(
+        &mut self,
+        device_index: u8,
+        is_ack: bool,
+        now: Instant,
+    ) -> Option<u64> {
         let Some(uid) = self.index_to_uid.get(&device_index).copied() else {
             // Unknown topology index while connected: ask for a fresh topology.
             let _ = self.send_physical(&build_request_topology(0), now);
@@ -879,8 +896,10 @@ impl MidiBridge {
                 return None;
             };
             match device.api_state {
-                ApiState::NeedsReset | ApiState::ResetSettling { .. } => return None,
-                ApiState::Activating { .. } => {
+                state if !accepts_activity(state, is_ack) => return None,
+                ApiState::NeedsReset
+                | ApiState::ResetSettling { .. }
+                | ApiState::Activating { .. } => {
                     device.api_state = ApiState::Active;
                     device.program_loaded = false;
                     device.last_ack = now;
@@ -969,8 +988,26 @@ impl MidiBridge {
                 .all(|device| device.api_state == ApiState::Active && device.program_loaded)
     }
 
+    /// Forwards the control buttons (not the piano keys) as undefined MIDI controllers.
+    fn handle_button(&mut self, device_index: u8, id: u16, pressed: bool, now: Instant) {
+        self.mark_api_activity(device_index, false, now);
+        let Some(message) = button_message(id, pressed) else {
+            return;
+        };
+        let result = self.virtual_keys.send(&message);
+        if self.trace {
+            self.trace_line(
+                now,
+                &format!(
+                    "BUTTON dev={device_index} id={id} pressed={pressed} ok={}",
+                    result.is_ok()
+                ),
+            );
+        }
+    }
+
     fn handle_program_event(&mut self, device_index: u8, data: [u32; 3], now: Instant) {
-        let Some(uid) = self.mark_api_activity(device_index, now) else {
+        let Some(uid) = self.mark_api_activity(device_index, false, now) else {
             if self.trace {
                 self.trace_line(
                     now,
@@ -1495,6 +1532,11 @@ impl MidiBridge {
     }
 }
 
+fn button_message(id: u16, pressed: bool) -> Option<[u8; 3]> {
+    let controller = u8::try_from(id).ok()?.checked_add(BUTTON_CC_BASE)?;
+    (controller <= BUTTON_CC_LAST).then_some([0xb0, controller, if pressed { 127 } else { 0 }])
+}
+
 fn format_hex(data: &[u8]) -> String {
     let mut out = String::with_capacity(data.len().saturating_mul(3));
     for (idx, byte) in data.iter().enumerate() {
@@ -1537,12 +1579,68 @@ fn create_virtual_ports(
     Ok((virtual_keys, virtual_lights))
 }
 
-#[cfg(not(unix))]
+/// Windows (WinMM) cannot create virtual MIDI ports, so the bridge attaches to two
+/// loopback ports made beforehand by a tool such as loopMIDI. Each loopback port has both
+/// ends: the bridge writes to the key port and reads from the light port.
+#[cfg(windows)]
+fn create_virtual_ports(
+    config: &Config,
+    tx: mpsc::Sender<Event>,
+) -> Result<(MidiOutputConnection, MidiInputConnection<()>)> {
+    let key_output = MidiOutput::new("lumi-bridge-keys")?;
+    let key_port = key_output
+        .ports()
+        .into_iter()
+        .find(|port| {
+            key_output
+                .port_name(port)
+                .is_ok_and(|name| name == config.input_port)
+        })
+        .with_context(|| missing_loopback_port(&config.input_port))?;
+
+    let mut light_input = MidiInput::new("lumi-bridge-lights")?;
+    light_input.ignore(Ignore::None);
+    let light_port = light_input
+        .ports()
+        .into_iter()
+        .find(|port| {
+            light_input
+                .port_name(port)
+                .is_ok_and(|name| name == config.lights_port)
+        })
+        .with_context(|| missing_loopback_port(&config.lights_port))?;
+
+    let virtual_keys = key_output
+        .connect(&key_port, "lumi-bridge-keys")
+        .map_err(|err| anyhow::anyhow!("could not open {:?}: {err}", config.input_port))?;
+    let virtual_lights = light_input
+        .connect(
+            &light_port,
+            "lumi-bridge-lights",
+            move |_timestamp, data, _| {
+                let _ = tx.send(Event::Light {
+                    data: data.to_vec(),
+                    received_at: Instant::now(),
+                });
+            },
+            (),
+        )
+        .map_err(|err| anyhow::anyhow!("could not open {:?}: {err}", config.lights_port))?;
+
+    Ok((virtual_keys, virtual_lights))
+}
+
+#[cfg(windows)]
+fn missing_loopback_port(name: &str) -> String {
+    format!("MIDI port {name:?} not found; start loopMIDI and add a port with exactly this name")
+}
+
+#[cfg(not(any(unix, windows)))]
 fn create_virtual_ports(
     _config: &Config,
     _tx: mpsc::Sender<Event>,
 ) -> Result<(MidiOutputConnection, MidiInputConnection<()>)> {
-    anyhow::bail!("virtual MIDI ports are only supported on macOS and Linux");
+    anyhow::bail!("virtual MIDI ports are not supported on this platform");
 }
 
 /// Assigns stable left-to-right block indices for all currently attached LUMI serials.
@@ -1626,9 +1724,41 @@ fn uid_from_serial(serial: &str) -> u64 {
     u64::from_le_bytes(digest.into())
 }
 
+/// Whether a message from a block counts in this state; see `mark_api_activity`.
+fn accepts_activity(state: ApiState, is_ack: bool) -> bool {
+    match state {
+        ApiState::NeedsReset | ApiState::ResetSettling { .. } => false,
+        ApiState::Activating { .. } => is_ack,
+        ApiState::Active => true,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_packet_ack_completes_the_activation() {
+        let now = Instant::now();
+        let activating = ApiState::Activating { last_sent_at: now };
+        assert!(!accepts_activity(activating, false));
+        assert!(accepts_activity(activating, true));
+        assert!(!accepts_activity(ApiState::NeedsReset, true));
+        assert!(!accepts_activity(
+            ApiState::ResetSettling { sent_at: now },
+            true
+        ));
+        assert!(accepts_activity(ApiState::Active, false));
+    }
+
+    #[test]
+    fn buttons_become_undefined_controllers() {
+        assert_eq!(button_message(0, true), Some([0xb0, 102, 127]));
+        assert_eq!(button_message(1, false), Some([0xb0, 103, 0]));
+        assert_eq!(button_message(17, true), Some([0xb0, 119, 127]));
+        assert_eq!(button_message(18, true), None);
+        assert_eq!(button_message(4095, true), None);
+    }
 
     #[test]
     fn block_index_assignment_is_stable_across_topology_refreshes() {

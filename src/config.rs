@@ -33,9 +33,9 @@ pub fn default_config_path() -> Result<PathBuf> {
         return Ok(PathBuf::from(path));
     }
 
-    let home = env::var_os("HOME")
+    let home = env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
         .map(PathBuf::from)
-        .context("HOME is not set; set LUMI_BRIDGE_SETTINGS explicitly")?;
+        .context("home directory is not set; set LUMI_BRIDGE_SETTINGS explicitly")?;
 
     #[cfg(target_os = "macos")]
     {
