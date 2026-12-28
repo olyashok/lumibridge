@@ -23,6 +23,9 @@ use crate::{
     },
 };
 
+/// Controllers 102-119 have no assigned meaning in MIDI; button `n` is sent as `102 + n`.
+const BUTTON_CC_BASE: u8 = 102;
+const BUTTON_CC_LAST: u8 = 119;
 const PROGRAM: &[u8] = include_bytes!("../assets/lumi_lights.bin");
 const HEAP_SIZE: usize = 7200;
 const ACTIVE_TICK: Duration = Duration::from_millis(5);
@@ -654,8 +657,13 @@ impl MidiBridge {
                 DeviceMessage::ProgramEvent { device_index, data } => {
                     self.handle_program_event(device_index, data, now);
                 }
+                DeviceMessage::Button {
+                    device_index,
+                    id,
+                    pressed,
+                } => self.handle_button(device_index, id, pressed, now),
                 DeviceMessage::ApiActivity { device_index } => {
-                    self.mark_api_activity(device_index, now);
+                    self.mark_api_activity(device_index, false, now);
                 }
             }
         }
@@ -855,7 +863,7 @@ impl MidiBridge {
     }
 
     fn handle_ack(&mut self, device_index: u8, counter: u16, now: Instant) {
-        let Some(uid) = self.mark_api_activity(device_index, now) else {
+        let Some(uid) = self.mark_api_activity(device_index, true, now) else {
             return;
         };
         if let Some(heap) = self.heaps.get_mut(&uid) {
@@ -867,7 +875,16 @@ impl MidiBridge {
 
     /// Records API activity for a device once it is in `Activating` or `Active` state.
     /// Ignores stale messages received during `NeedsReset` / `ResetSettling`.
-    fn mark_api_activity(&mut self, device_index: u8, now: Instant) -> Option<u64> {
+    ///
+    /// Only a packet ack completes the activation. Other messages can still come from the block's
+    /// previous program; writing the heap before the block has acked `beginAPIMode` makes it drop
+    /// the first packet, and that late ack then looks like the ack of the dropped packet.
+    fn mark_api_activity(
+        &mut self,
+        device_index: u8,
+        is_ack: bool,
+        now: Instant,
+    ) -> Option<u64> {
         let Some(uid) = self.index_to_uid.get(&device_index).copied() else {
             // Unknown topology index while connected: ask for a fresh topology.
             let _ = self.send_physical(&build_request_topology(0), now);
@@ -879,8 +896,10 @@ impl MidiBridge {
                 return None;
             };
             match device.api_state {
-                ApiState::NeedsReset | ApiState::ResetSettling { .. } => return None,
-                ApiState::Activating { .. } => {
+                state if !accepts_activity(state, is_ack) => return None,
+                ApiState::NeedsReset
+                | ApiState::ResetSettling { .. }
+                | ApiState::Activating { .. } => {
                     device.api_state = ApiState::Active;
                     device.program_loaded = false;
                     device.last_ack = now;
@@ -969,8 +988,26 @@ impl MidiBridge {
                 .all(|device| device.api_state == ApiState::Active && device.program_loaded)
     }
 
+    /// Forwards the control buttons (not the piano keys) as undefined MIDI controllers.
+    fn handle_button(&mut self, device_index: u8, id: u16, pressed: bool, now: Instant) {
+        self.mark_api_activity(device_index, false, now);
+        let Some(message) = button_message(id, pressed) else {
+            return;
+        };
+        let result = self.virtual_keys.send(&message);
+        if self.trace {
+            self.trace_line(
+                now,
+                &format!(
+                    "BUTTON dev={device_index} id={id} pressed={pressed} ok={}",
+                    result.is_ok()
+                ),
+            );
+        }
+    }
+
     fn handle_program_event(&mut self, device_index: u8, data: [u32; 3], now: Instant) {
-        let Some(uid) = self.mark_api_activity(device_index, now) else {
+        let Some(uid) = self.mark_api_activity(device_index, false, now) else {
             if self.trace {
                 self.trace_line(
                     now,
@@ -1495,6 +1532,11 @@ impl MidiBridge {
     }
 }
 
+fn button_message(id: u16, pressed: bool) -> Option<[u8; 3]> {
+    let controller = u8::try_from(id).ok()?.checked_add(BUTTON_CC_BASE)?;
+    (controller <= BUTTON_CC_LAST).then_some([0xb0, controller, if pressed { 127 } else { 0 }])
+}
+
 fn format_hex(data: &[u8]) -> String {
     let mut out = String::with_capacity(data.len().saturating_mul(3));
     for (idx, byte) in data.iter().enumerate() {
@@ -1682,9 +1724,41 @@ fn uid_from_serial(serial: &str) -> u64 {
     u64::from_le_bytes(digest.into())
 }
 
+/// Whether a message from a block counts in this state; see `mark_api_activity`.
+fn accepts_activity(state: ApiState, is_ack: bool) -> bool {
+    match state {
+        ApiState::NeedsReset | ApiState::ResetSettling { .. } => false,
+        ApiState::Activating { .. } => is_ack,
+        ApiState::Active => true,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_packet_ack_completes_the_activation() {
+        let now = Instant::now();
+        let activating = ApiState::Activating { last_sent_at: now };
+        assert!(!accepts_activity(activating, false));
+        assert!(accepts_activity(activating, true));
+        assert!(!accepts_activity(ApiState::NeedsReset, true));
+        assert!(!accepts_activity(
+            ApiState::ResetSettling { sent_at: now },
+            true
+        ));
+        assert!(accepts_activity(ApiState::Active, false));
+    }
+
+    #[test]
+    fn buttons_become_undefined_controllers() {
+        assert_eq!(button_message(0, true), Some([0xb0, 102, 127]));
+        assert_eq!(button_message(1, false), Some([0xb0, 103, 0]));
+        assert_eq!(button_message(17, true), Some([0xb0, 119, 127]));
+        assert_eq!(button_message(18, true), None);
+        assert_eq!(button_message(4095, true), None);
+    }
 
     #[test]
     fn block_index_assignment_is_stable_across_topology_refreshes() {
